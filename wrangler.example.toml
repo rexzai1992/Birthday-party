@@ -1,0 +1,7 @@
+name = "birthday-party-r2-api"
+main = "worker/r2-upload-worker.js"
+compatibility_date = "2026-05-08"
+
+[[r2_buckets]]
+binding = "BIRTHDAY_UPLOADS"
+bucket_name = "birthday-party-uploads"
