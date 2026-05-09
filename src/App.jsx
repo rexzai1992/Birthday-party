@@ -52,7 +52,7 @@ const APPROVED_ORDER_KEY = 'birthday-approved-order'
 const HIDDEN_MOMENTS_KEY = 'birthday-hidden-moments'
 const ACCEPTED_IMAGES = ['image/jpeg', 'image/png', 'image/webp']
 const ACCEPTED_VIDEOS = ['video/mp4', 'video/quicktime', 'video/webm']
-const ACCEPTED_AUDIO = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4']
+const ACCEPTED_AUDIO = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4', 'audio/x-m4a']
 const WISH_FONTS = {
   classic: 'Georgia, serif',
   modern: 'Inter, system-ui, sans-serif',
@@ -90,6 +90,8 @@ const DEFAULT_SETTINGS = {
   transitionStyle: 'fade',
   songName: 'No real song selected',
   songUrl: '',
+  songFileId: '',
+  coverFileId: '',
 }
 
 const organizerMoments = [
@@ -341,6 +343,36 @@ function loadSettings() {
   }
 }
 
+function settingsForStorage(settings) {
+  return {
+    ...settings,
+    coverPhotoUrl: settings.coverFileId ? '' : settings.coverPhotoUrl,
+    songUrl: settings.songFileId ? '' : settings.songUrl,
+  }
+}
+
+async function copyText(value) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch {
+    // Fall back below for browsers that block clipboard on non-HTTPS LAN URLs.
+  }
+
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.left = '-9999px'
+  document.body.appendChild(textarea)
+  textarea.select()
+  const copied = document.execCommand('copy')
+  textarea.remove()
+  return copied
+}
+
 function App() {
   const isPresentPath = window.location.pathname === '/present'
   const isGuestUploadPath = window.location.pathname === '/upload'
@@ -362,11 +394,21 @@ function App() {
     }
   })
   const [mediaUrls, setMediaUrls] = useState({})
+  const mediaUrlsRef = useRef({})
 
   useEffect(() => localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(submissions)), [submissions])
-  useEffect(() => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)), [settings])
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsForStorage(settings)))
+    } catch (err) {
+      console.warn('Could not save party settings locally.', err)
+    }
+  }, [settings])
   useEffect(() => localStorage.setItem(APPROVED_ORDER_KEY, JSON.stringify(approvedOrder)), [approvedOrder])
   useEffect(() => localStorage.setItem(HIDDEN_MOMENTS_KEY, JSON.stringify(hiddenMomentIds)), [hiddenMomentIds])
+  useEffect(() => {
+    mediaUrlsRef.current = mediaUrls
+  }, [mediaUrls])
 
   useEffect(() => {
     let cancelled = false
@@ -389,17 +431,53 @@ function App() {
     }
   }, [mediaUrls, submissions])
 
+  useEffect(() => {
+    let cancelled = false
+
+    async function hydrateSettingsMedia() {
+      const patch = {}
+
+      if (settings.coverFileId && !settings.coverPhotoUrl) {
+        const coverBlob = await storageProvider.getFile(settings.coverFileId)
+        if (coverBlob) {
+          patch.coverPhotoUrl = URL.createObjectURL(coverBlob)
+        }
+      }
+
+      if (settings.songFileId && !settings.songUrl) {
+        const songBlob = await storageProvider.getFile(settings.songFileId)
+        if (songBlob) {
+          patch.songUrl = URL.createObjectURL(songBlob)
+        }
+      }
+
+      if (!cancelled && Object.keys(patch).length) {
+        setSettings((current) => ({ ...current, ...patch }))
+      }
+    }
+
+    hydrateSettingsMedia().catch((err) => console.warn('Could not load party media from storage.', err))
+    return () => {
+      cancelled = true
+    }
+  }, [settings.coverFileId, settings.coverPhotoUrl, settings.songFileId, settings.songUrl])
+
+  useEffect(() => () => {
+    Object.values(mediaUrlsRef.current).forEach((url) => URL.revokeObjectURL(url))
+  }, [])
+
   const stats = useMemo(() => {
     const files = submissions.flatMap((submission) => submission.files)
     const used = files.reduce((sum, file) => sum + file.size, 0)
+    const storageLimit = Math.max(1, Number(settings.storageLimit) || DEFAULT_STORAGE_LIMIT)
     return {
       used,
-      remaining: Math.max(settings.storageLimit - used, 0),
+      remaining: Math.max(storageLimit - used, 0),
       photos: files.filter((file) => file.kind === 'photo').length,
       videos: files.filter((file) => file.kind === 'video').length,
       wishes: submissions.filter((submission) => submission.wish.trim()).length,
       files,
-      percent: settings.storageLimit ? Math.min(100, (used / settings.storageLimit) * 100) : 0,
+      percent: Math.min(100, (used / storageLimit) * 100),
     }
   }, [settings.storageLimit, submissions])
 
@@ -424,7 +502,8 @@ function App() {
 
       const fileToSave = isImage ? await compressImageIfPossible(file) : file
       projectedSize += fileToSave.size
-      if (projectedSize > settings.storageLimit) {
+      const storageLimit = Math.max(1, Number(settings.storageLimit) || DEFAULT_STORAGE_LIMIT)
+      if (projectedSize > storageLimit) {
         throw new Error('Storage is full. Please ask the organizer to increase the limit or remove unused uploads.')
       }
       preparedFiles.push({
@@ -466,6 +545,16 @@ function App() {
     const submission = submissions.find((item) => item.id === id)
     if (submission) {
       await Promise.all(submission.files.map((file) => storageProvider.deleteFile(file.id)))
+      setMediaUrls((current) => {
+        const next = { ...current }
+        submission.files.forEach((file) => {
+          if (next[file.id]) {
+            URL.revokeObjectURL(next[file.id])
+            delete next[file.id]
+          }
+        })
+        return next
+      })
     }
     setSubmissions((current) => current.filter((item) => item.id !== id))
     setApprovedOrder((current) => current.filter((item) => item !== id))
@@ -474,6 +563,13 @@ function App() {
 
   async function deleteFile(fileId) {
     await storageProvider.deleteFile(fileId)
+    setMediaUrls((current) => {
+      if (!current[fileId]) return current
+      URL.revokeObjectURL(current[fileId])
+      const next = { ...current }
+      delete next[fileId]
+      return next
+    })
     setSubmissions((current) =>
       current
         .map((submission) => ({ ...submission, files: submission.files.filter((file) => file.id !== fileId) }))
@@ -492,6 +588,16 @@ function App() {
   async function clearRejected() {
     const rejected = submissions.filter((submission) => submission.status === 'rejected')
     await Promise.all(rejected.flatMap((submission) => submission.files).map((file) => storageProvider.deleteFile(file.id)))
+    setMediaUrls((current) => {
+      const next = { ...current }
+      rejected.flatMap((submission) => submission.files).forEach((file) => {
+        if (next[file.id]) {
+          URL.revokeObjectURL(next[file.id])
+          delete next[file.id]
+        }
+      })
+      return next
+    })
     setSubmissions((current) => current.filter((submission) => submission.status !== 'rejected'))
   }
 
@@ -673,7 +779,7 @@ function UploadPage({ addSubmission, stats, settings, standalone = false }) {
   const [success, setSuccess] = useState(false)
   const [progress, setProgress] = useState(0)
   const selectedSize = [...photos, ...videos].reduce((sum, file) => sum + file.size, 0)
-  const full = stats.used >= settings.storageLimit
+  const full = stats.used >= Math.max(1, Number(settings.storageLimit) || DEFAULT_STORAGE_LIMIT)
   const previewText = wish || 'Your birthday wish appears here'
 
   useEffect(() => {
@@ -910,12 +1016,13 @@ function FileInput({ accept, files, icon: Icon, label, multiple, onChange }) {
 
 function StorageBar({ stats, settings, selectedSize = 0 }) {
   const projected = stats.used + selectedSize
-  const projectedPercent = Math.min(100, (projected / settings.storageLimit) * 100)
+  const limit = Math.max(1, Number(settings.storageLimit) || DEFAULT_STORAGE_LIMIT)
+  const projectedPercent = Math.min(100, (projected / limit) * 100)
   return (
     <div className="mt-6">
       <div className="mb-2 flex justify-between text-sm font-bold text-slate-600">
         <span>Estimated storage after submit</span>
-        <span>{formatBytes(projected)} / {formatBytes(settings.storageLimit)}</span>
+        <span>{formatBytes(projected)} / {formatBytes(limit)}</span>
       </div>
       <div className="h-3 overflow-hidden rounded-full bg-slate-100">
         <div className={`h-full ${projectedPercent > 90 ? 'bg-red-500' : 'bg-rose-500'}`} style={{ width: `${projectedPercent}%` }} />
@@ -940,6 +1047,7 @@ function PartySettingsPanel({ setSettings, settings }) {
   const [birthdayName, setBirthdayName] = useState(settings.birthdayName)
   const [partyTitle, setPartyTitle] = useState(settings.partyTitle)
   const [coverPhotoUrl, setCoverPhotoUrl] = useState(settings.coverPhotoUrl)
+  const [coverFileId, setCoverFileId] = useState(settings.coverFileId)
   const [showWishesOnMedia, setShowWishesOnMedia] = useState(settings.showWishesOnMedia)
   const [typingEffect, setTypingEffect] = useState(settings.typingEffect)
   const [slideSeconds, setSlideSeconds] = useState(settings.slideSeconds)
@@ -947,6 +1055,7 @@ function PartySettingsPanel({ setSettings, settings }) {
   const [transitionStyle, setTransitionStyle] = useState(settings.transitionStyle)
   const [songName, setSongName] = useState(settings.songName)
   const [songUrl, setSongUrl] = useState(settings.songUrl)
+  const [songFileId, setSongFileId] = useState(settings.songFileId)
   const [coverError, setCoverError] = useState('')
   const [songError, setSongError] = useState('')
 
@@ -962,12 +1071,17 @@ function PartySettingsPanel({ setSettings, settings }) {
       return
     }
     const image = await compressImageIfPossible(file)
-    const reader = new FileReader()
-    reader.onload = () => setCoverPhotoUrl(reader.result)
-    reader.readAsDataURL(image)
+    try {
+      const id = `party-cover-${crypto.randomUUID()}`
+      await storageProvider.saveFile(id, image)
+      setCoverFileId(id)
+      setCoverPhotoUrl(URL.createObjectURL(image))
+    } catch (err) {
+      setCoverError(err.message || 'Could not save the cover photo.')
+    }
   }
 
-  function chooseSong(file) {
+  async function chooseSong(file) {
     setSongError('')
     if (!file) return
     if (!ACCEPTED_AUDIO.includes(file.type)) {
@@ -978,12 +1092,15 @@ function PartySettingsPanel({ setSettings, settings }) {
       setSongError('Song file must be 20MB or smaller for this local demo.')
       return
     }
-    const reader = new FileReader()
-    reader.onload = () => {
+    try {
+      const id = `party-song-${crypto.randomUUID()}`
+      await storageProvider.saveFile(id, file)
       setSongName(file.name)
-      setSongUrl(reader.result)
+      setSongFileId(id)
+      setSongUrl(URL.createObjectURL(file))
+    } catch (err) {
+      setSongError(err.message || 'Could not save the song file.')
     }
-    reader.readAsDataURL(file)
   }
 
   function savePartySettings() {
@@ -992,6 +1109,7 @@ function PartySettingsPanel({ setSettings, settings }) {
       birthdayName: birthdayName.trim() || DEFAULT_SETTINGS.birthdayName,
       partyTitle: partyTitle.trim() || DEFAULT_SETTINGS.partyTitle,
       coverPhotoUrl,
+      coverFileId,
       showWishesOnMedia,
       typingEffect,
       slideSeconds: Math.max(3, Math.min(15, Number(slideSeconds) || DEFAULT_SETTINGS.slideSeconds)),
@@ -999,6 +1117,7 @@ function PartySettingsPanel({ setSettings, settings }) {
       transitionStyle,
       songName: songName || DEFAULT_SETTINGS.songName,
       songUrl,
+      songFileId,
     }))
   }
 
@@ -1026,13 +1145,13 @@ function PartySettingsPanel({ setSettings, settings }) {
             <span className="flex min-h-16 items-center justify-center gap-3 rounded-md border-2 border-dashed border-rose-200 bg-rose-50/50 p-4 text-center font-semibold text-slate-700">
               <Music className="h-6 w-6 text-rose-500" />
               Choose song audio
-              <input className="sr-only" type="file" accept="audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/webm,audio/mp4" onChange={(event) => chooseSong(event.target.files[0])} />
+              <input className="sr-only" type="file" accept="audio/mpeg,audio/mp3,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/x-m4a,.m4a" onChange={(event) => chooseSong(event.target.files[0])} />
             </span>
           </label>
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md bg-slate-50 p-3 text-sm font-semibold text-slate-700">
             <Music className="h-5 w-5 text-rose-500" />
             {songName || DEFAULT_SETTINGS.songName}
-            {songUrl && <button className="ml-auto rounded-md border border-slate-200 px-3 py-2 text-xs font-black text-slate-600" type="button" onClick={() => { setSongName(DEFAULT_SETTINGS.songName); setSongUrl('') }}>Remove song</button>}
+            {songUrl && <button className="ml-auto rounded-md border border-slate-200 px-3 py-2 text-xs font-black text-slate-600" type="button" onClick={() => { setSongName(DEFAULT_SETTINGS.songName); setSongUrl(''); setSongFileId('') }}>Remove song</button>}
           </div>
           {songError && <p className="mt-3 rounded-md bg-red-50 p-3 text-sm font-semibold text-red-700">{songError}</p>}
           <div className="mt-5 grid gap-4 md:grid-cols-2">
@@ -1084,6 +1203,8 @@ function PartySettingsPanel({ setSettings, settings }) {
 function StoragePanel({ clearRejected, deleteFile, exportList, setSettings, settings, stats, submissions }) {
   const [limitGb, setLimitGb] = useState((settings.storageLimit / GB).toFixed(1))
   const rejectedCount = submissions.filter((submission) => submission.status === 'rejected').length
+  const parsedLimitGb = Number(limitGb)
+  const canSaveLimit = Number.isFinite(parsedLimitGb) && parsedLimitGb >= 0.1
 
   return (
     <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
@@ -1110,8 +1231,9 @@ function StoragePanel({ clearRejected, deleteFile, exportList, setSettings, sett
           <span className="mb-2 block text-sm font-bold">Maximum storage limit in GB</span>
           <input className="min-h-12 w-full rounded-md border border-slate-200 px-3" min="0.1" step="0.1" type="number" value={limitGb} onChange={(event) => setLimitGb(event.target.value)} />
         </label>
-        <button className="inline-flex min-h-12 items-center justify-center gap-2 rounded-md bg-rose-500 px-5 font-black text-white" type="button" onClick={() => setSettings((current) => ({ ...current, storageLimit: Math.max(0.1, Number(limitGb)) * GB }))}><Save className="h-5 w-5" /> Save limit</button>
+        <button className="inline-flex min-h-12 items-center justify-center gap-2 rounded-md bg-rose-500 px-5 font-black text-white disabled:bg-slate-300" disabled={!canSaveLimit} type="button" onClick={() => setSettings((current) => ({ ...current, storageLimit: parsedLimitGb * GB }))}><Save className="h-5 w-5" /> Save limit</button>
       </div>
+      {!canSaveLimit && <p className="mt-2 text-sm font-semibold text-red-600">Storage limit must be 0.1GB or higher.</p>}
       <div className="mt-5 overflow-hidden rounded-md border border-slate-200">
         <div className="grid grid-cols-[1fr_110px_145px_72px] bg-slate-50 px-3 py-2 text-xs font-black uppercase text-slate-500">
           <span>Media item</span><span>Size</span><span>Upload date</span><span></span>
@@ -1264,13 +1386,13 @@ function SharePage() {
         <p className="mt-3 text-slate-600">Send this link to friends and family before the event</p>
         <div className="mt-5 flex min-h-14 items-center justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-4">
           <span className="truncate text-sm font-semibold">{uploadLink}</span>
-          <button className="rounded-md bg-rose-500 p-3 text-white" type="button" title="Copy link" onClick={() => navigator.clipboard.writeText(uploadLink)}><Copy className="h-5 w-5" /></button>
+          <button className="rounded-md bg-rose-500 p-3 text-white" type="button" title="Copy link" onClick={() => copyText(uploadLink)}><Copy className="h-5 w-5" /></button>
         </div>
         <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-4">
           <p className="mb-2 font-black text-slate-900">Party presentation link</p>
           <div className="flex min-h-12 items-center justify-between gap-3">
             <span className="truncate text-sm font-semibold">{presentLink}</span>
-            <button className="rounded-md bg-slate-900 p-3 text-white" type="button" title="Copy presentation link" onClick={() => navigator.clipboard.writeText(presentLink)}><Copy className="h-5 w-5" /></button>
+            <button className="rounded-md bg-slate-900 p-3 text-white" type="button" title="Copy presentation link" onClick={() => copyText(presentLink)}><Copy className="h-5 w-5" /></button>
           </div>
         </div>
         <div className="mt-5 rounded-md bg-emerald-50 p-4">
@@ -1310,6 +1432,7 @@ function Playback({ submissions, mediaUrls, settings }) {
   const slideMotion = getSlideMotion(settings.transitionStyle)
   const textMotion = getTextMotion(settings.textAnimation)
   const slideDuration = Math.max(3, Math.min(15, Number(settings.slideSeconds) || DEFAULT_SETTINGS.slideSeconds)) * 1000
+  const shouldUseVideoDuration = playing && active?.file?.kind === 'video'
 
   const playSong = useCallback(async () => {
     if (!soundOn || !settings.songUrl || !audioRef.current) return
@@ -1325,6 +1448,7 @@ function Playback({ submissions, mediaUrls, settings }) {
 
   useEffect(() => {
     if (!playing || slides.length === 0) return
+    if (shouldUseVideoDuration) return
     const timer = setTimeout(() => {
       if (index >= slides.length - 1) {
         if (loop) {
@@ -1339,7 +1463,7 @@ function Playback({ submissions, mediaUrls, settings }) {
       }
     }, slideDuration)
     return () => clearTimeout(timer)
-  }, [index, loop, playing, slideDuration, slides.length, stopSong])
+  }, [index, loop, playing, shouldUseVideoDuration, slideDuration, slides.length, stopSong])
 
   useEffect(() => {
     if (!playing) {
@@ -1365,6 +1489,21 @@ function Playback({ submissions, mediaUrls, settings }) {
   async function enterFullScreen() {
     if (presentationRef.current?.requestFullscreen) {
       await presentationRef.current.requestFullscreen()
+    }
+  }
+
+  function goToNextSlide() {
+    if (slides.length === 0) return
+    if (index >= slides.length - 1) {
+      if (loop) {
+        setIndex(0)
+      } else {
+        setPlaying(false)
+        setIndex(0)
+        stopSong()
+      }
+    } else {
+      setIndex((current) => current + 1)
     }
   }
 
@@ -1402,7 +1541,7 @@ function Playback({ submissions, mediaUrls, settings }) {
               </motion.div>
             )}
             {active?.file?.kind === 'video' && (
-              <motion.video className="absolute inset-0 h-full w-full object-cover opacity-90" key={`${index}-${active.file.id}`} src={getMediaSrc(active.file, mediaUrls)} autoPlay muted={!soundOn} loop playsInline transition={{ duration: 0.8 }} {...slideMotion} />
+              <motion.video className="absolute inset-0 h-full w-full object-cover opacity-90" key={`${index}-${active.file.id}`} src={getMediaSrc(active.file, mediaUrls)} autoPlay muted={!soundOn} playsInline transition={{ duration: 0.8 }} onEnded={goToNextSlide} {...slideMotion} />
             )}
             {active?.file?.kind === 'demo-video' && <DemoVideoMoment active={active} mediaUrls={mediaUrls} slideMotion={slideMotion} />}
           </AnimatePresence>

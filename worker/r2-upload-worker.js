@@ -4,6 +4,14 @@ const corsHeaders = {
   'access-control-allow-headers': 'content-type, x-file-name',
 }
 
+const MB = 1024 * 1024
+const IMAGE_LIMIT = 10 * MB
+const VIDEO_LIMIT = 100 * MB
+const AUDIO_LIMIT = 20 * MB
+const acceptedImages = new Set(['image/jpeg', 'image/png', 'image/webp'])
+const acceptedVideos = new Set(['video/mp4', 'video/quicktime', 'video/webm'])
+const acceptedAudio = new Set(['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4', 'audio/x-m4a'])
+
 function response(body, init = {}) {
   return new Response(body, {
     ...init,
@@ -33,6 +41,20 @@ export default {
 
     if (request.method === 'PUT') {
       const contentType = request.headers.get('content-type') || 'application/octet-stream'
+      const contentLength = Number(request.headers.get('content-length') || 0)
+      const isImage = acceptedImages.has(contentType)
+      const isVideo = acceptedVideos.has(contentType)
+      const isAudio = acceptedAudio.has(contentType)
+      const maxSize = isImage ? IMAGE_LIMIT : isVideo ? VIDEO_LIMIT : isAudio ? AUDIO_LIMIT : 0
+
+      if (!maxSize) {
+        return response('Unsupported file type', { status: 415 })
+      }
+
+      if (contentLength > maxSize) {
+        return response('File is too large', { status: 413 })
+      }
+
       const fileName = decodeURIComponent(request.headers.get('x-file-name') || key)
       await env.BIRTHDAY_UPLOADS.put(key, request.body, {
         httpMetadata: { contentType },
